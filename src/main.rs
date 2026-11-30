@@ -36,6 +36,7 @@ fn observation_field_possible(field: &str, protocol: Protocol) -> bool {
         || rustgfw_core::tcp_rtt::FIELDS.contains(&field)
         || rustgfw_core::tcp_shape::FIELDS.contains(&field)
         || rustgfw_core::tls::FIELDS.contains(&field)
+        || rustgfw_core::tls_behavior::FIELDS.contains(&field)
         || rustgfw_core::trojan::FIELDS.contains(&field)
     {
         protocol == Protocol::Tcp
@@ -246,6 +247,9 @@ impl Options {
                 .iter()
                 .any(|field| needs_tcp_field(field));
         let needs_tls = rustgfw_core::tls::FIELDS
+            .iter()
+            .any(|field| needs_tcp_field(field));
+        let needs_tls_behavior = rustgfw_core::tls_behavior::FIELDS
             .iter()
             .any(|field| needs_tcp_field(field));
         let needs_dns_tcp = rustgfw_core::dns::FIELDS
@@ -476,6 +480,11 @@ impl Options {
                 needs_trojan.then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::new(rustgfw_core::trojan::TrojanSequence::default())
+                    })
+                }),
+                needs_tls_behavior.then(|| {
+                    BidirectionalAnalyzerRule::observing(None, || {
+                        Box::new(rustgfw_core::tls_behavior::TlsBehavior::default())
                     })
                 }),
             ]

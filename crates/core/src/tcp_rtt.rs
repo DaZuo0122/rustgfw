@@ -8,14 +8,19 @@ pub const FIELDS: &[&str] = &[
     "tcp_rtt.transport_median_us",
     "tcp_rtt.application_estimate_us",
     "tcp_rtt.diff_us",
+    "tcp_rtt.ratio_milli",
+    "tcp_rtt.sustained_diff_us",
+    "tcp_rtt.sustained_ratio_milli",
     "tcp_rtt.completed_pairs",
     "tcp_rtt.transport_samples",
     "tcp_rtt.correlation_peak_milli",
 ];
 
-const MAX_PACKETS: usize = 64;
+const MAX_PACKETS: usize = 256;
 const WINDOW_PAIRS: usize = 3;
 const MAX_SHIFT_MS: u64 = 1000;
+const MAX_HISTORY: usize = 64;
+const SUSTAINED_PEAK_MIN_MILLI: u64 = 80;
 
 #[derive(Clone, Copy)]
 struct SentPacket {
@@ -39,6 +44,20 @@ pub struct TcpRtt {
     packets: Vec<TimedPacket>,
     pending: Vec<SentPacket>,
     rtt_samples: Vec<(usize, u64)>,
+    last_recorded_pair: usize,
+    diff_history: Vec<u64>,
+    ratio_history: Vec<u64>,
+}
+
+fn median_u64(values: &[u64]) -> u64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let middle = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        ((u128::from(sorted[middle - 1]) + u128::from(sorted[middle])) / 2) as u64
+    } else {
+        sorted[middle]
+    }
 }
 
 impl TcpRtt {
@@ -47,9 +66,12 @@ impl TcpRtt {
         self.packets.clear();
         self.pending.clear();
         self.rtt_samples.clear();
+        self.last_recorded_pair = 0;
+        self.diff_history.clear();
+        self.ratio_history.clear();
     }
 
-    fn estimate(&self) -> Option<Vec<Observation>> {
+    fn estimate(&mut self) -> Option<Vec<Observation>> {
         let mut pair_starts = Vec::new();
         for index in 1..self.packets.len() {
             if self.packets[index].reverse && !self.packets[index - 1].reverse {
@@ -71,15 +93,12 @@ impl TcpRtt {
             .map(|(_, rtt)| *rtt)
             .collect::<Vec<_>>();
         if rtts.is_empty() {
+            rtts = self.rtt_samples.iter().map(|(_, rtt)| *rtt).collect();
+        }
+        if rtts.is_empty() {
             return None;
         }
-        rtts.sort_unstable();
-        let middle = rtts.len() / 2;
-        let transport_rtt = if rtts.len().is_multiple_of(2) {
-            ((u128::from(rtts[middle - 1]) + u128::from(rtts[middle])) / 2) as u64
-        } else {
-            rtts[middle]
-        };
+        let transport_rtt = median_u64(&rtts);
         let window = &self.packets[window_start..];
         let outgoing = window
             .iter()
@@ -119,24 +138,55 @@ impl TcpRtt {
             }
         }
         let application_rtt = best_shift_ms * 1000;
+        let diff_us = application_rtt.saturating_sub(transport_rtt);
+        let ratio_milli = (application_rtt.saturating_mul(1000)) / transport_rtt.max(1);
         let peak_milli =
             (best_score * 1000.0 / (outgoing.len() * incoming.len()) as f64).round() as u64;
-        Some(
-            [
-                ("tcp_rtt.transport_median_us", transport_rtt),
-                ("tcp_rtt.application_estimate_us", application_rtt),
-                ("tcp_rtt.diff_us", application_rtt - transport_rtt),
-                ("tcp_rtt.completed_pairs", pair_starts.len() as u64),
-                ("tcp_rtt.transport_samples", rtts.len() as u64),
-                ("tcp_rtt.correlation_peak_milli", peak_milli),
-            ]
-            .into_iter()
-            .map(|(field, value)| Observation {
-                field,
-                value: value.to_string(),
-            })
-            .collect(),
-        )
+        let completed_pairs = pair_starts.len();
+        if peak_milli >= SUSTAINED_PEAK_MIN_MILLI {
+            if completed_pairs == self.last_recorded_pair && !self.diff_history.is_empty() {
+                if let Some(last) = self.diff_history.last_mut() {
+                    *last = diff_us;
+                }
+                if let Some(last) = self.ratio_history.last_mut() {
+                    *last = ratio_milli;
+                }
+            } else {
+                self.last_recorded_pair = completed_pairs;
+                if self.diff_history.len() == MAX_HISTORY {
+                    self.diff_history.remove(0);
+                    self.ratio_history.remove(0);
+                }
+                self.diff_history.push(diff_us);
+                self.ratio_history.push(ratio_milli);
+            }
+        }
+        let mut observations = [
+            ("tcp_rtt.transport_median_us", transport_rtt),
+            ("tcp_rtt.application_estimate_us", application_rtt),
+            ("tcp_rtt.diff_us", diff_us),
+            ("tcp_rtt.ratio_milli", ratio_milli),
+            ("tcp_rtt.completed_pairs", completed_pairs as u64),
+            ("tcp_rtt.transport_samples", rtts.len() as u64),
+            ("tcp_rtt.correlation_peak_milli", peak_milli),
+        ]
+        .into_iter()
+        .map(|(field, value)| Observation {
+            field,
+            value: value.to_string(),
+        })
+        .collect::<Vec<_>>();
+        if !self.diff_history.is_empty() {
+            observations.push(Observation {
+                field: "tcp_rtt.sustained_diff_us",
+                value: median_u64(&self.diff_history).to_string(),
+            });
+            observations.push(Observation {
+                field: "tcp_rtt.sustained_ratio_milli",
+                value: median_u64(&self.ratio_history).to_string(),
+            });
+        }
+        Some(observations)
     }
 }
 
@@ -298,10 +348,33 @@ mod tests {
             Some("50000")
         );
         assert_eq!(value(&proxied, "tcp_rtt.diff_us"), Some("40000"));
+        assert_eq!(value(&proxied, "tcp_rtt.ratio_milli"), Some("5000"));
+        assert_eq!(value(&proxied, "tcp_rtt.sustained_diff_us"), Some("40000"));
+        assert_eq!(
+            value(&proxied, "tcp_rtt.sustained_ratio_milli"),
+            Some("5000")
+        );
         assert_eq!(value(&proxied, "tcp_rtt.completed_pairs"), Some("3"));
         assert_eq!(value(&proxied, "tcp_rtt.transport_samples"), Some("3"));
         let direct = three_pairs(15_000);
         assert_eq!(value(&direct, "tcp_rtt.diff_us"), Some("5000"));
+        assert_eq!(value(&direct, "tcp_rtt.ratio_milli"), Some("1500"));
+    }
+
+    #[test]
+    fn continues_tracking_sustained_discrepancy_beyond_64_packets() {
+        let mut analyzer = TcpRtt::default();
+        let mut last = Analysis::Pending;
+        for index in 0..40u32 {
+            let start = u64::from(index) * 100_000;
+            let seq = 100 + index * 40;
+            analyzer.feed_timed(seq, &[1; 40], false, Some(at(start)));
+            analyzer.observe_header(0x10, 0, seq + 40, true, Some(at(start + 10_000)));
+            last = analyzer.feed_timed(500 + index * 40, &[2; 40], true, Some(at(start + 55_000)));
+        }
+        assert_eq!(value(&last, "tcp_rtt.completed_pairs"), Some("40"));
+        assert_eq!(value(&last, "tcp_rtt.sustained_diff_us"), Some("45000"));
+        assert_eq!(value(&last, "tcp_rtt.sustained_ratio_milli"), Some("5500"));
     }
 
     #[test]

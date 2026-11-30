@@ -54,6 +54,15 @@ pub trait StreamAnalyzer {
 /// `reverse` is relative to the first packet that created the flow.
 pub trait BidirectionalStreamAnalyzer {
     fn feed(&mut self, bytes: &[u8], reverse: bool) -> Analysis;
+
+    fn feed_timed(
+        &mut self,
+        bytes: &[u8],
+        reverse: bool,
+        _capture_time: Option<CaptureTime>,
+    ) -> Analysis {
+        self.feed(bytes, reverse)
+    }
 }
 
 /// Observes payload-bearing TCP packets before stream reassembly. Packet
@@ -397,17 +406,23 @@ struct TcpEvent<'a> {
     payload: &'a [u8],
 }
 
+#[derive(Clone, Copy)]
+struct TcpBytesContext {
+    direction: usize,
+    reverse: bool,
+    capture_time: Option<CaptureTime>,
+}
+
 fn analyze_tcp_bytes(
     flow: &mut Flow,
     bytes: &[u8],
-    direction: usize,
-    reverse: bool,
+    context: TcpBytesContext,
     analyzers: &[AnalyzerRule],
     bidirectional: &[BidirectionalAnalyzerRule],
     has_rules: bool,
 ) -> TcpAnalysis {
     let mut output = TcpAnalysis::default();
-    for (slot, rule) in flow.directions[direction]
+    for (slot, rule) in flow.directions[context.direction]
         .analyzers
         .iter_mut()
         .zip(analyzers)
@@ -432,7 +447,7 @@ fn analyze_tcp_bytes(
             continue;
         };
         if collect_tcp_analysis(
-            analyzer.feed(bytes, reverse),
+            analyzer.feed_timed(bytes, context.reverse, context.capture_time),
             rule.matches.as_ref(),
             &mut flow.facts,
             &mut flow.blocked,
@@ -996,8 +1011,11 @@ impl<P> Inspect<P> {
             analyze_tcp_bytes(
                 flow,
                 input.bytes,
-                usize::from(input.reverse),
-                input.reverse,
+                TcpBytesContext {
+                    direction: usize::from(input.reverse),
+                    reverse: input.reverse,
+                    capture_time: None,
+                },
                 &self.analyzers,
                 &self.bidirectional_analyzers,
                 !self.flow_rules.is_empty() || !self.rule_graph.is_empty(),
@@ -1680,8 +1698,11 @@ impl<P: Policy> Policy for Inspect<P> {
                         let stream_analysis = analyze_tcp_bytes(
                             flow,
                             &bytes,
-                            direction,
-                            reverse,
+                            TcpBytesContext {
+                                direction,
+                                reverse,
+                                capture_time: packet.capture_time,
+                            },
                             &self.analyzers,
                             &self.bidirectional_analyzers,
                             !self.flow_rules.is_empty() || !self.rule_graph.is_empty(),

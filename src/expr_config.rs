@@ -68,6 +68,7 @@ pub fn compile(source: &str) -> Result<RuleGraph, String> {
                     && !rustgfw_core::mux_cool::FIELDS.contains(&field)
                     && !rustgfw_core::http3::FIELDS.contains(&field)
                     && !rustgfw_core::tls::FIELDS.contains(&field)
+                    && !rustgfw_core::tls_behavior::FIELDS.contains(&field)
                     && !rustgfw_core::trojan::FIELDS.contains(&field)
                     && !rustgfw_core::fet::FIELDS.contains(&field)
                     && !rustgfw_core::tcp_rtt::FIELDS.contains(&field)

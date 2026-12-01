@@ -71,7 +71,8 @@ struct PendingTurn {
 #[derive(Clone, Copy)]
 struct TimedData {
     reverse: bool,
-    elapsed_us: u64,
+    start_us: u64,
+    end_us: u64,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -390,7 +391,7 @@ impl UdpBehavior {
                 .zip(turn.first_tiny_server_time)
                 .and_then(|(now, before)| now.elapsed_us_since(before))
             {
-                let min_gap = (self.effective_down_rtt_us() / 2).max(8_000);
+                let min_gap = (self.effective_down_rtt_us() / 2).clamp(8_000, 20_000);
                 if gap >= min_gap {
                     self.ack_before_data_turns += 1;
                     push_bounded(&mut self.ack_data_gaps, gap);
@@ -414,7 +415,8 @@ impl UdpBehavior {
         capture_time: Option<CaptureTime>,
         observations: &mut Vec<Observation>,
     ) {
-        if length < 96 || self.timed_data.len() >= MAX_CORR_PACKETS {
+        let min_len = if reverse { 96 } else { 64 };
+        if length < min_len || self.timed_data.len() >= MAX_CORR_PACKETS {
             return;
         }
         let Some(time) = capture_time else {
@@ -424,7 +426,7 @@ impl UdpBehavior {
             let Some(elapsed) = time.elapsed_us_since(start).filter(|elapsed| {
                 self.timed_data
                     .last()
-                    .is_none_or(|last| *elapsed >= last.elapsed_us)
+                    .is_none_or(|last| *elapsed >= last.end_us)
             }) else {
                 self.post_start_time = Some(time);
                 self.timed_data.clear();
@@ -436,9 +438,18 @@ impl UdpBehavior {
             self.post_start_time = Some(time);
             0
         };
+        let gap_limit = self.burst_gap_us();
+        if let Some(last) = self.timed_data.last_mut()
+            && last.reverse == reverse
+            && elapsed_us.saturating_sub(last.end_us) <= gap_limit
+        {
+            last.end_us = elapsed_us;
+            return;
+        }
         self.timed_data.push(TimedData {
             reverse,
-            elapsed_us,
+            start_us: elapsed_us,
+            end_us: elapsed_us,
         });
         if !reverse {
             return;
@@ -467,12 +478,12 @@ impl UdpBehavior {
         let outgoing = window
             .iter()
             .filter(|packet| !packet.reverse)
-            .map(|packet| packet.elapsed_us)
+            .map(|packet| packet.start_us)
             .collect::<Vec<_>>();
         let incoming = window
             .iter()
             .filter(|packet| packet.reverse)
-            .map(|packet| packet.elapsed_us)
+            .map(|packet| packet.start_us)
             .collect::<Vec<_>>();
         let Some(max_delay) = incoming
             .last()
@@ -485,7 +496,7 @@ impl UdpBehavior {
         if min_shift_ms > max_shift_ms {
             return;
         }
-        let jitter_us = (transport_base / 4).clamp(1_000, 20_000) as f64;
+        let jitter_us = (transport_base / 4).clamp(3_000, 20_000) as f64;
         let mut best_shift_ms = min_shift_ms;
         let mut best_score = -1.0;
         for shift_ms in min_shift_ms..=max_shift_ms {
@@ -1051,6 +1062,84 @@ mod tests {
                 .parse::<u64>()
                 .unwrap()
                 >= 15_000
+        );
+    }
+
+    #[test]
+    fn transoceanic_direct_h3_keepalive_does_not_alias_to_2x_rtt() {
+        let mut analyzer = UdpBehavior::default();
+        // Transoceanic 150ms downstream RTT direct HTTP/3 keepalive with alternating
+        // 1-packet and 5-packet responses spaced every 165ms (must stay ~1x RTT, not alias to 2x).
+        let mut events = vec![
+            (false, quic_initial(1200), 0),
+            (true, quic_initial(1280), 150_000),
+            (false, quic_short(893), 172_000),
+            (true, quic_short(1280), 324_000),
+            (true, quic_short(1280), 324_500),
+            (true, quic_short(512), 325_000),
+        ];
+        let mut t = 335_000u64;
+        for turn in 0..6 {
+            // Mix 78B HTTP/3 GETs (between 64B and 95B) with larger POSTs to verify GETs are
+            // included in correlation and do not create phantom 2x-RTT response aliasing.
+            let req_len = if turn % 3 == 0 { 1_020 } else { 78 };
+            events.push((false, quic_short(req_len), t));
+            if turn % 2 == 0 {
+                events.push((true, quic_short(320), t + 150_000));
+            } else {
+                for k in 0..5 {
+                    events.push((true, quic_short(1280), t + 150_000 + k * 400));
+                }
+            }
+            t += 165_000;
+        }
+        let obs = feed_all(&mut analyzer, &events);
+        if let Some(ratio) = value(&obs, "udp_behavior.sustained_rtt_ratio_milli") {
+            assert!(
+                ratio.parse::<u64>().unwrap() < 1_300,
+                "direct transoceanic HTTP/3 aliased to ratio={ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn transoceanic_proxy_ack_gap_works_when_proxy_rtt_exceeds_target_rtt() {
+        let mut analyzer = UdpBehavior::default();
+        // Transoceanic RTT_cp = 150ms (down = 140ms), proxy->target RTT_pt = 40ms (< down/2 = 70ms).
+        let mut events = vec![
+            (false, quic_initial(1280), 0),
+            (true, quic_initial(1280), 140_000),
+            (false, quic_short(480), 155_000),
+            (true, quic_short(308), 295_000),
+        ];
+        let mut t = 350_000u64;
+        for _ in 0..5 {
+            events.push((false, quic_short(320), t));
+            events.push((true, quic_short(28), t + 140_000));
+            events.push((true, quic_short(720), t + 180_000));
+            t += 240_000;
+        }
+        let obs = feed_all(&mut analyzer, &events);
+        assert!(
+            value(&obs, "udp_behavior.ack_before_data_turns")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+                >= 4
+        );
+        assert!(
+            value(&obs, "udp_behavior.ack_data_gap_median_us")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >= 35_000
+        );
+        assert!(
+            value(&obs, "udp_behavior.sustained_rtt_diff_us")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >= 30_000
         );
     }
 }

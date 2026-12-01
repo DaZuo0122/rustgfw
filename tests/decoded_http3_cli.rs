@@ -28,8 +28,7 @@ fn cli_routes_two_http3_requests_through_expression_rules() {
         "/tests/fixtures/decoded-http3-rules.json"
     );
     let mut process = Command::new(env!("CARGO_BIN_EXE_rustgfw"))
-        .arg("decoded-http3")
-        .arg(format!("rules-file={rules}"))
+        .args(["decoded-http3", "--rules", rules])
         .env("RUST_LOG", "warn")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -66,5 +65,51 @@ fn cli_routes_two_http3_requests_through_expression_rules() {
             json!({"scope":"42","stream_id":0,"verdict":"accept"}),
             json!({"scope":"42","stream_id":4,"verdict":"drop_flow"}),
         ]
+    );
+}
+
+#[test]
+fn cli_check_and_fields_report_analyzers_and_warnings() {
+    let rules = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/decoded-http3-rules.json"
+    );
+    let check = Command::new(env!("CARGO_BIN_EXE_rustgfw"))
+        .args(["check", rules, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let report: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert!(report["rules"].as_u64().unwrap() >= 1);
+
+    let fields = Command::new(env!("CARGO_BIN_EXE_rustgfw"))
+        .args([
+            "fields",
+            "--proto",
+            "udp",
+            "--analyzer",
+            "udp_behavior",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fields.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fields.stderr)
+    );
+    let groups: Value = serde_json::from_slice(&fields.stdout).unwrap();
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["analyzer"], "udp_behavior");
+    assert!(
+        groups[0]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "udp_behavior.nested_handshake_turns")
     );
 }

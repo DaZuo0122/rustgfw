@@ -1,6 +1,6 @@
 # Windows backend
 
-`rustgfw windivert <WinDivert.dll 路径> <network|forward> <accept|drop> [规则...]` 使用与 Linux 相同的传输层规则、HTTP Host、TLS SNI 和 DNS 分析器。`network` 捕获本机收发，`forward` 捕获经过本机的包。WinDivert 2.2 负责抓包、裁决和原包重新注入；本机模式会尝试将 `DropFlow` 下沉到 WFP，无法下沉时由用户态后续逐包执行。
+`rustgfw windivert [--dll WinDivert.dll] [--layer network|forward] [--policy accept|drop] [-r rules.json] [--rule ...]` 使用与 Linux 相同的传输层规则、HTTP Host、TLS SNI 和 DNS 分析器。`network` 捕获本机收发，`forward` 捕获经过本机的包。WinDivert 2.2 负责抓包、裁决和原包重新注入；本机模式会尝试将 `DropFlow` 下沉到 WFP，无法下沉时由用户态后续逐包执行。
 
 动态 WFP 监听在直接指定 HTTP Host、TLS SNI、DNS 名称，或表达式可能产生 `DropFlow` 时启动。表达式的 `block` 动作可阻断 TCP/UDP 流，TCP 上的 `drop_packet` 也会阻断整个流；仅用于 UDP 的逐包丢弃与载荷替换不会启动该监听。
 

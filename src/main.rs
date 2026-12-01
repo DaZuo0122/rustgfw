@@ -1,3 +1,4 @@
+use clap::Parser;
 use rustgfw_core::{
     Verdict,
     inspect::{
@@ -8,12 +9,134 @@ use rustgfw_core::{
     rule_graph::{RuleGraph, RuleNode},
     rules::{Rule, RulesLimits},
 };
-use std::time::Duration;
+use std::process::ExitCode;
 
+mod cli;
 mod decoded_http3;
 mod expr_config;
 
 type Error = Box<dyn std::error::Error>;
+
+const SSH_FIELDS: &[&str] = &["ssh.protocol", "ssh.software", "ssh.banner"];
+
+struct FieldGroup {
+    analyzer: &'static str,
+    proto: &'static str,
+    fields: &'static [&'static str],
+}
+
+const FIELD_GROUPS: &[FieldGroup] = &[
+    FieldGroup {
+        analyzer: "http",
+        proto: "tcp",
+        fields: rustgfw_core::http::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "http2",
+        proto: "tcp",
+        fields: rustgfw_core::http2::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "http3",
+        proto: "udp",
+        fields: rustgfw_core::http3::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "tls",
+        proto: "tcp",
+        fields: rustgfw_core::tls::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "tls_behavior",
+        proto: "tcp",
+        fields: rustgfw_core::tls_behavior::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "tcp_rtt",
+        proto: "tcp",
+        fields: rustgfw_core::tcp_rtt::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "tcp_shape",
+        proto: "tcp",
+        fields: rustgfw_core::tcp_shape::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "trojan",
+        proto: "tcp",
+        fields: rustgfw_core::trojan::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "fet",
+        proto: "tcp",
+        fields: rustgfw_core::fet::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "socks",
+        proto: "tcp",
+        fields: rustgfw_core::socks::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "vless",
+        proto: "tcp",
+        fields: rustgfw_core::vless::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "mux_cool",
+        proto: "tcp",
+        fields: rustgfw_core::mux_cool::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "sing_mux",
+        proto: "tcp",
+        fields: rustgfw_core::sing_mux::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "sing_mux_frames",
+        proto: "tcp",
+        fields: rustgfw_core::sing_mux_frames::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "ssh",
+        proto: "tcp",
+        fields: SSH_FIELDS,
+    },
+    FieldGroup {
+        analyzer: "dns",
+        proto: "tcp/udp",
+        fields: rustgfw_core::dns::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "quic",
+        proto: "udp",
+        fields: rustgfw_core::quic::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "dtls",
+        proto: "udp",
+        fields: rustgfw_core::dtls::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "udp_shape",
+        proto: "udp",
+        fields: rustgfw_core::udp_shape::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "udp_behavior",
+        proto: "udp",
+        fields: rustgfw_core::udp_behavior::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "wireguard",
+        proto: "udp",
+        fields: rustgfw_core::wireguard::FIELDS,
+    },
+    FieldGroup {
+        analyzer: "openvpn",
+        proto: "tcp/udp",
+        fields: rustgfw_core::openvpn::FIELDS,
+    },
+];
 
 fn observation_field_possible(field: &str, protocol: Protocol) -> bool {
     if rustgfw_core::wireguard::FIELDS.contains(&field)
@@ -47,39 +170,200 @@ fn observation_field_possible(field: &str, protocol: Protocol) -> bool {
     }
 }
 
-fn main() -> Result<(), Error> {
-    init_logging()?;
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    match args.first().map(String::as_str) {
-        Some("nfqueue") => run_nfqueue(&args[1..]),
-        Some("windivert") => run_windivert(&args[1..]),
-        Some("decoded-http3") => decoded_http3::run(&args[1..]),
-        _ => Err("usage: rustgfw nfqueue <queue> <accept|drop> [rules...] [nft=input|output|forward] [ctmark=0x80000000] | rustgfw windivert <dll> <network|forward> <accept|drop> [rules...] | rustgfw decoded-http3 rules-file=path; shared options: inspect-flows=N transport-flows=N flow-idle-seconds=N reorder-bytes=N http-header-bytes=N tls-buffer-bytes=N dns-message-bytes=N ssh-banner-bytes=N".into()),
+fn main() -> ExitCode {
+    let parsed = cli::Cli::parse();
+    if let Err(error) = run(parsed) {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn run(parsed: cli::Cli) -> Result<(), Error> {
+    if !matches!(
+        parsed.command,
+        cli::Command::Check(_) | cli::Command::Fields(_)
+    ) {
+        init_logging(&parsed.log_level, parsed.log_format)?;
+    }
+    match parsed.command {
+        #[cfg(target_os = "linux")]
+        cli::Command::Nfqueue(args) => run_nfqueue(args),
+        #[cfg(target_os = "windows")]
+        cli::Command::Windivert(args) => run_windivert(args),
+        cli::Command::DecodedHttp3(args) => decoded_http3::run(args),
+        cli::Command::Check(args) => run_check(args),
+        cli::Command::Fields(args) => run_fields(args),
     }
 }
 
-fn init_logging() -> Result<(), Error> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    match std::env::var("RUSTGFW_LOG_FORMAT").as_deref() {
-        Ok("json") => tracing_subscriber::fmt()
+fn init_logging(level: &str, format: cli::LogFormat) -> Result<(), Error> {
+    let filter = tracing_subscriber::EnvFilter::try_new(level)
+        .map_err(|error| format!("invalid --log-level {level:?}: {error}"))?;
+    match format {
+        cli::LogFormat::Json => tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
             .json()
             .try_init()
             .map_err(std::io::Error::other)?,
-        Ok("text") | Err(_) => tracing_subscriber::fmt()
+        cli::LogFormat::Text => tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
             .try_init()
             .map_err(std::io::Error::other)?,
-        Ok(other) => {
-            return Err(
-                format!("unknown RUSTGFW_LOG_FORMAT {other:?}; expected text or json").into(),
-            );
-        }
     }
     Ok(())
+}
+
+struct AnalyzerPlan {
+    http: bool,
+    http2: bool,
+    mux_cool: bool,
+    sing_mux: bool,
+    tls: bool,
+    tls_behavior: bool,
+    dns_tcp: bool,
+    ssh: bool,
+    socks: bool,
+    vless: bool,
+    fet: bool,
+    tcp_shape: bool,
+    tcp_rtt: bool,
+    trojan: bool,
+    openvpn_tcp: bool,
+    dns_udp: bool,
+    wireguard_udp: bool,
+    openvpn_udp: bool,
+    quic_client: bool,
+    quic_server: bool,
+    dtls_udp: bool,
+    udp_shape: bool,
+    udp_behavior: bool,
+}
+
+impl AnalyzerPlan {
+    fn from_graph(expr_rules: &RuleGraph) -> Self {
+        let eligible = |rule: &RuleNode, protocol| {
+            rule.condition
+                .can_match_protocol(protocol, &observation_field_possible)
+        };
+        let needs_tcp_field = |field| {
+            expr_rules
+                .iter()
+                .any(|rule| eligible(rule, Protocol::Tcp) && rule.condition.references_field(field))
+        };
+        let needs_udp_any = |fields: &[&str]| {
+            expr_rules.iter().any(|rule| {
+                eligible(rule, Protocol::Udp)
+                    && fields
+                        .iter()
+                        .any(|field| rule.condition.references_field(field))
+            })
+        };
+        Self {
+            http: rustgfw_core::http::FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f)),
+            http2: rustgfw_core::http2::FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f)),
+            mux_cool: rustgfw_core::mux_cool::FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f)),
+            sing_mux: rustgfw_core::sing_mux::FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f))
+                || rustgfw_core::sing_mux_frames::FIELDS
+                    .iter()
+                    .any(|f| needs_tcp_field(f)),
+            tls: rustgfw_core::tls::FIELDS.iter().any(|f| needs_tcp_field(f)),
+            tls_behavior: rustgfw_core::tls_behavior::FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f)),
+            dns_tcp: rustgfw_core::dns::FIELDS.iter().any(|f| needs_tcp_field(f)),
+            ssh: SSH_FIELDS.iter().any(|f| needs_tcp_field(f)),
+            socks: rustgfw_core::socks::FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f)),
+            vless: rustgfw_core::vless::FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f)),
+            fet: rustgfw_core::fet::FIELDS.iter().any(|f| needs_tcp_field(f)),
+            tcp_shape: rustgfw_core::tcp_shape::FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f)),
+            tcp_rtt: rustgfw_core::tcp_rtt::FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f)),
+            trojan: rustgfw_core::trojan::FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f)),
+            openvpn_tcp: rustgfw_core::openvpn::TCP_FIELDS
+                .iter()
+                .any(|f| needs_tcp_field(f)),
+            dns_udp: needs_udp_any(rustgfw_core::dns::FIELDS),
+            wireguard_udp: needs_udp_any(rustgfw_core::wireguard::FIELDS),
+            openvpn_udp: needs_udp_any(rustgfw_core::openvpn::FIELDS),
+            quic_client: expr_rules.iter().any(|rule| {
+                eligible(rule, Protocol::Udp)
+                    && rustgfw_core::quic::FIELDS.iter().any(|field| {
+                        !rustgfw_core::quic::SERVER_FIELDS.contains(field)
+                            && rule.condition.references_field(field)
+                    })
+            }),
+            quic_server: needs_udp_any(rustgfw_core::quic::SERVER_FIELDS),
+            dtls_udp: needs_udp_any(rustgfw_core::dtls::FIELDS),
+            udp_shape: needs_udp_any(rustgfw_core::udp_shape::FIELDS),
+            udp_behavior: needs_udp_any(rustgfw_core::udp_behavior::FIELDS),
+        }
+    }
+
+    fn tcp_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for (enabled, name) in [
+            (self.http, "http"),
+            (self.http2, "http2"),
+            (self.mux_cool, "mux_cool"),
+            (self.sing_mux || self.http2, "sing_mux_h2"),
+            (self.sing_mux, "sing_mux_frames"),
+            (self.tls, "tls"),
+            (self.tls_behavior, "tls_behavior"),
+            (self.dns_tcp, "dns_tcp"),
+            (self.ssh, "ssh"),
+            (self.socks, "socks"),
+            (self.vless, "vless"),
+            (self.fet, "fet"),
+            (self.tcp_shape, "tcp_shape"),
+            (self.tcp_rtt, "tcp_rtt"),
+            (self.trojan, "trojan"),
+            (self.openvpn_tcp, "openvpn_tcp"),
+        ] {
+            if enabled {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    fn udp_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for (enabled, name) in [
+            (self.dns_udp, "dns_udp"),
+            (self.wireguard_udp, "wireguard"),
+            (self.openvpn_udp, "openvpn_udp"),
+            (self.quic_client, "quic_client"),
+            (self.quic_server, "quic_server"),
+            (self.dtls_udp, "dtls"),
+            (self.udp_shape, "udp_shape"),
+            (self.udp_behavior, "udp_behavior"),
+        ] {
+            if enabled {
+                names.push(name);
+            }
+        }
+        names
+    }
 }
 
 struct Options {
@@ -89,8 +373,6 @@ struct Options {
     tls_sni: Vec<String>,
     dns_names: Vec<String>,
     expr_rules: RuleGraph,
-    nft_hook: Option<String>,
-    ctmark: Option<u32>,
     inspect_limits: InspectLimits,
     rules_limits: RulesLimits,
     http_header_bytes: usize,
@@ -98,96 +380,45 @@ struct Options {
     dns_message_bytes: usize,
     ssh_banner_bytes: usize,
 }
+
 impl Options {
-    fn parse(default: &str, args: &[String]) -> Result<Self, Error> {
-        let default = match default {
-            "accept" => Verdict::Accept,
-            "drop" => Verdict::Drop,
-            _ => return Err("policy must be accept or drop".into()),
+    fn from_args(
+        policy: cli::PolicyArg,
+        rules: cli::RuleArgs,
+        limits: cli::LimitArgs,
+    ) -> Result<Self, Error> {
+        let expr_rules = match rules.rules {
+            Some(path) => expr_config::load(&path)?,
+            None => RuleGraph::default(),
         };
-        let mut options = Self {
-            default,
-            rules: Vec::new(),
-            http_hosts: Vec::new(),
-            tls_sni: Vec::new(),
-            dns_names: Vec::new(),
-            expr_rules: RuleGraph::default(),
-            nft_hook: None,
-            ctmark: None,
-            inspect_limits: InspectLimits::default(),
-            rules_limits: RulesLimits::default(),
-            http_header_bytes: 16384,
-            tls_buffer_bytes: 131072,
-            dns_message_bytes: 65535,
-            ssh_banner_bytes: 1024,
-        };
-        let mut rule_file_seen = false;
-        for arg in args {
-            if let Some(host) = arg.strip_prefix("http-host=") {
-                options.http_hosts.push(host.to_owned());
-            } else if let Some(host) = arg.strip_prefix("tls-sni=") {
-                options.tls_sni.push(host.to_owned());
-            } else if let Some(name) = arg.strip_prefix("dns-name=") {
-                options
-                    .dns_names
-                    .push(name.trim_end_matches('.').to_ascii_lowercase());
-            } else if let Some(path) = arg.strip_prefix("rules-file=") {
-                if rule_file_seen {
-                    return Err("specify at most one rules file".into());
-                }
-                options.expr_rules = expr_config::load(std::path::Path::new(path))?;
-                rule_file_seen = true;
-            } else if let Some(hook) = arg.strip_prefix("nft=") {
-                if options.nft_hook.replace(hook.to_owned()).is_some() {
-                    return Err("specify at most one nft hook".into());
-                }
-            } else if let Some(mask) = arg.strip_prefix("ctmark=") {
-                let mask = mask
-                    .strip_prefix("0x")
-                    .ok_or("ctmark must be hexadecimal, for example 0x80000000")?;
-                let mask = u32::from_str_radix(mask, 16)?;
-                if mask.count_ones() != 1 || options.ctmark.replace(mask).is_some() {
-                    return Err("specify one reserved ctmark bit".into());
-                }
-            } else if let Some(value) = arg.strip_prefix("inspect-flows=") {
-                options.inspect_limits.max_flows = value.parse()?;
-            } else if let Some(value) = arg.strip_prefix("transport-flows=") {
-                options.rules_limits.max_flows = value.parse()?;
-            } else if let Some(value) = arg.strip_prefix("flow-idle-seconds=") {
-                let seconds: u64 = value.parse()?;
-                if seconds == 0 {
-                    return Err("flow-idle-seconds must be positive".into());
-                }
-                let idle = Duration::from_secs(seconds);
-                options.inspect_limits.idle = idle;
-                options.rules_limits.idle = idle;
-            } else if let Some(value) = arg.strip_prefix("reorder-bytes=") {
-                options.inspect_limits.reorder_bytes = value.parse()?;
-            } else if let Some(value) = arg.strip_prefix("http-header-bytes=") {
-                options.http_header_bytes = value.parse()?;
-                if options.http_header_bytes == 0 {
-                    return Err("http-header-bytes must be positive".into());
-                }
-            } else if let Some(value) = arg.strip_prefix("tls-buffer-bytes=") {
-                options.tls_buffer_bytes = value.parse()?;
-                if options.tls_buffer_bytes == 0 {
-                    return Err("tls-buffer-bytes must be positive".into());
-                }
-            } else if let Some(value) = arg.strip_prefix("dns-message-bytes=") {
-                options.dns_message_bytes = value.parse()?;
-                if options.dns_message_bytes == 0 {
-                    return Err("dns-message-bytes must be positive".into());
-                }
-            } else if let Some(value) = arg.strip_prefix("ssh-banner-bytes=") {
-                options.ssh_banner_bytes = value.parse()?;
-                if options.ssh_banner_bytes == 0 {
-                    return Err("ssh-banner-bytes must be positive".into());
-                }
-            } else {
-                options.rules.push(parse_rule(arg)?);
-            }
-        }
-        Ok(options)
+        Ok(Self {
+            default: policy.into(),
+            rules: rules.transport_rules,
+            http_hosts: rules.http_hosts,
+            tls_sni: rules.tls_sni,
+            dns_names: rules
+                .dns_names
+                .into_iter()
+                .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
+                .collect(),
+            expr_rules,
+            inspect_limits: limits.inspect_limits(),
+            rules_limits: limits.rules_limits(),
+            http_header_bytes: limits.http_header_bytes,
+            tls_buffer_bytes: limits.tls_buffer_bytes,
+            dns_message_bytes: limits.dns_message_bytes,
+            ssh_banner_bytes: limits.ssh_banner_bytes,
+        })
+    }
+
+    #[cfg(test)]
+    fn default_accept() -> Self {
+        Self::from_args(
+            cli::PolicyArg::Accept,
+            cli::RuleArgs::default(),
+            cli::LimitArgs::default(),
+        )
+        .unwrap()
     }
 
     #[cfg(target_os = "windows")]
@@ -223,118 +454,10 @@ impl Options {
         let dns_message_bytes = self.dns_message_bytes;
         let ssh_banner_bytes = self.ssh_banner_bytes;
         let dns_names = self.dns_names;
-        let eligible = |rule: &RuleNode, protocol| {
-            rule.condition
-                .can_match_protocol(protocol, &observation_field_possible)
-        };
-        let needs_tcp_field = |field| {
-            self.expr_rules
-                .iter()
-                .any(|rule| eligible(rule, Protocol::Tcp) && rule.condition.references_field(field))
-        };
-        let needs_http = rustgfw_core::http::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_http2 = rustgfw_core::http2::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_mux_cool = rustgfw_core::mux_cool::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_sing_mux = rustgfw_core::sing_mux::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field))
-            || rustgfw_core::sing_mux_frames::FIELDS
-                .iter()
-                .any(|field| needs_tcp_field(field));
-        let needs_tls = rustgfw_core::tls::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_tls_behavior = rustgfw_core::tls_behavior::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_dns_tcp = rustgfw_core::dns::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_ssh = ["ssh.protocol", "ssh.software", "ssh.banner"]
-            .into_iter()
-            .any(needs_tcp_field);
-        let needs_socks = rustgfw_core::socks::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_vless = rustgfw_core::vless::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_fet = rustgfw_core::fet::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_tcp_shape = rustgfw_core::tcp_shape::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_tcp_rtt = rustgfw_core::tcp_rtt::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_trojan = rustgfw_core::trojan::FIELDS
-            .iter()
-            .any(|field| needs_tcp_field(field));
-        let needs_dns_udp = self.expr_rules.iter().any(|rule| {
-            eligible(rule, Protocol::Udp)
-                && rustgfw_core::dns::FIELDS
-                    .iter()
-                    .any(|field| rule.condition.references_field(field))
-        });
-        let needs_wireguard_udp = self.expr_rules.iter().any(|rule| {
-            eligible(rule, Protocol::Udp)
-                && rustgfw_core::wireguard::FIELDS
-                    .iter()
-                    .any(|field| rule.condition.references_field(field))
-        });
-        let needs_openvpn_udp = self.expr_rules.iter().any(|rule| {
-            eligible(rule, Protocol::Udp)
-                && rustgfw_core::openvpn::FIELDS
-                    .iter()
-                    .any(|field| rule.condition.references_field(field))
-        });
-        let needs_quic_client = self.expr_rules.iter().any(|rule| {
-            eligible(rule, Protocol::Udp)
-                && rustgfw_core::quic::FIELDS.iter().any(|field| {
-                    !rustgfw_core::quic::SERVER_FIELDS.contains(field)
-                        && rule.condition.references_field(field)
-                })
-        });
-        let needs_quic_server = self.expr_rules.iter().any(|rule| {
-            eligible(rule, Protocol::Udp)
-                && rustgfw_core::quic::SERVER_FIELDS
-                    .iter()
-                    .any(|field| rule.condition.references_field(field))
-        });
-        let needs_dtls_udp = self.expr_rules.iter().any(|rule| {
-            eligible(rule, Protocol::Udp)
-                && rustgfw_core::dtls::FIELDS
-                    .iter()
-                    .any(|field| rule.condition.references_field(field))
-        });
-        let needs_udp_shape = self.expr_rules.iter().any(|rule| {
-            eligible(rule, Protocol::Udp)
-                && rustgfw_core::udp_shape::FIELDS
-                    .iter()
-                    .any(|field| rule.condition.references_field(field))
-        });
-        let needs_udp_behavior = self.expr_rules.iter().any(|rule| {
-            eligible(rule, Protocol::Udp)
-                && rustgfw_core::udp_behavior::FIELDS
-                    .iter()
-                    .any(|field| rule.condition.references_field(field))
-        });
-        let needs_openvpn_tcp = self.expr_rules.iter().any(|rule| {
-            eligible(rule, Protocol::Tcp)
-                && rustgfw_core::openvpn::TCP_FIELDS
-                    .iter()
-                    .any(|field| rule.condition.references_field(field))
-        });
+        let plan = AnalyzerPlan::from_graph(&self.expr_rules);
         let analyzers = [
             if self.tls_sni.is_empty() {
-                needs_tls.then(|| {
+                plan.tls.then(|| {
                     AnalyzerRule::observing(None, move || {
                         Box::new(rustgfw_core::tls::TlsHello::with_buffer_limit(
                             tls_buffer_bytes,
@@ -349,7 +472,7 @@ impl Options {
                 })
             },
             if dns_names.is_empty() {
-                needs_dns_tcp.then(|| {
+                plan.dns_tcp.then(|| {
                     AnalyzerRule::observing(Some(53), move || {
                         Box::new(rustgfw_core::dns::DnsTcp::with_message_limit(
                             dns_message_bytes,
@@ -363,7 +486,7 @@ impl Options {
                     ))
                 })
             },
-            needs_ssh.then(|| {
+            plan.ssh.then(|| {
                 AnalyzerRule::observing(None, move || {
                     Box::new(rustgfw_core::ssh::SshBanner::with_limit(ssh_banner_bytes))
                 })
@@ -381,38 +504,38 @@ impl Options {
         .into_iter()
         .collect();
         let udp_analyzers = [
-            needs_dns_udp
+            plan.dns_udp
                 .then(|| UdpStreamRule::new(Some(DatagramPort::Either(53)), || Box::new(DnsUdp))),
-            needs_wireguard_udp.then(|| {
+            plan.wireguard_udp.then(|| {
                 UdpStreamRule::new(None, || {
                     Box::new(rustgfw_core::wireguard::WireGuard::default())
                 })
             }),
-            needs_openvpn_udp.then(|| {
+            plan.openvpn_udp.then(|| {
                 UdpStreamRule::new(None, || {
                     Box::new(rustgfw_core::openvpn::OpenVpnUdp::default())
                 })
             }),
-            needs_quic_client.then(|| {
+            plan.quic_client.then(|| {
                 UdpStreamRule::new(
                     None,
                     || Box::new(rustgfw_core::quic::QuicInitial::default()),
                 )
             }),
-            needs_quic_server.then(|| {
+            plan.quic_server.then(|| {
                 UdpStreamRule::new(None, || {
                     Box::new(rustgfw_core::quic::QuicServerInitial::default())
                 })
             }),
-            needs_dtls_udp.then(|| {
+            plan.dtls_udp.then(|| {
                 UdpStreamRule::new(None, || Box::new(rustgfw_core::dtls::DtlsHello::default()))
             }),
-            needs_udp_shape.then(|| {
+            plan.udp_shape.then(|| {
                 UdpStreamRule::new(None, || {
                     Box::new(rustgfw_core::udp_shape::UdpShape::default())
                 })
             }),
-            needs_udp_behavior.then(|| {
+            plan.udp_behavior.then(|| {
                 UdpStreamRule::new(None, || {
                     Box::new(rustgfw_core::udp_behavior::UdpBehavior::default())
                 })
@@ -430,7 +553,7 @@ impl Options {
         .with_bidirectional_analyzers(
             [
                 if self.http_hosts.is_empty() {
-                    needs_http.then(|| {
+                    plan.http.then(|| {
                         BidirectionalAnalyzerRule::observing(None, move || {
                             Box::new(rustgfw_core::http::HttpConversation::with_header_limit(
                                 http_header_bytes,
@@ -449,52 +572,52 @@ impl Options {
                         },
                     )
                 },
-                needs_openvpn_tcp.then(|| {
+                plan.openvpn_tcp.then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::new(rustgfw_core::openvpn::OpenVpnTcp::default())
                     })
                 }),
-                needs_http2.then(|| {
+                plan.http2.then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::<rustgfw_core::http2::Http2Conversation>::default()
                     })
                 }),
-                needs_mux_cool.then(|| {
+                plan.mux_cool.then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::<rustgfw_core::mux_cool::MuxCool>::default()
                     })
                 }),
-                (needs_sing_mux || needs_http2).then(|| {
+                (plan.sing_mux || plan.http2).then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::<rustgfw_core::sing_mux::SingMuxH2>::default()
                     })
                 }),
-                needs_sing_mux.then(|| {
+                plan.sing_mux.then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::<rustgfw_core::sing_mux_frames::SingMuxFrames>::default()
                     })
                 }),
-                needs_socks.then(|| {
+                plan.socks.then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::new(rustgfw_core::socks::SocksRequest::default())
                     })
                 }),
-                needs_vless.then(|| {
+                plan.vless.then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::new(rustgfw_core::vless::VlessRequest::default())
                     })
                 }),
-                needs_fet.then(|| {
+                plan.fet.then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::new(rustgfw_core::fet::FullyEncryptedTraffic::default())
                     })
                 }),
-                needs_trojan.then(|| {
+                plan.trojan.then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::new(rustgfw_core::trojan::TrojanSequence::default())
                     })
                 }),
-                needs_tls_behavior.then(|| {
+                plan.tls_behavior.then(|| {
                     BidirectionalAnalyzerRule::observing(None, || {
                         Box::new(rustgfw_core::tls_behavior::TlsBehavior::default())
                     })
@@ -506,12 +629,12 @@ impl Options {
         )
         .with_tcp_packet_analyzers(
             [
-                needs_tcp_shape.then(|| {
+                plan.tcp_shape.then(|| {
                     TcpPacketRule::new(None, || {
                         Box::new(rustgfw_core::tcp_shape::TcpShape::default())
                     })
                 }),
-                needs_tcp_rtt.then(|| {
+                plan.tcp_rtt.then(|| {
                     TcpPacketRule::new(None, || Box::new(rustgfw_core::tcp_rtt::TcpRtt::default()))
                 }),
             ]
@@ -524,8 +647,96 @@ impl Options {
     }
 }
 
+fn run_check(args: cli::CheckArgs) -> Result<(), Error> {
+    let graph = expr_config::load(&args.path)?;
+    let rule_count = graph.iter().count();
+    let plan = AnalyzerPlan::from_graph(&graph);
+    let tcp_analyzers = plan.tcp_names();
+    let udp_analyzers = plan.udp_names();
+    let mut warnings = Vec::new();
+    if plan.tls_behavior && args.reorder_bytes <= InspectLimits::default().reorder_bytes {
+        warnings.push(format!(
+            "tls_behavior.* is active with reorder_bytes={}; consider --reorder-bytes 128k on lossy WAN links",
+            args.reorder_bytes
+        ));
+    }
+    if args.json {
+        let report = serde_json::json!({
+            "path": args.path,
+            "rules": rule_count,
+            "tcp_analyzers": tcp_analyzers,
+            "udp_analyzers": udp_analyzers,
+            "warnings": warnings,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("OK: {} ({rule_count} rules)", args.path.display());
+        println!(
+            "  TCP analyzers : {}",
+            if tcp_analyzers.is_empty() {
+                "(none)".to_owned()
+            } else {
+                tcp_analyzers.join(", ")
+            }
+        );
+        println!(
+            "  UDP analyzers : {}",
+            if udp_analyzers.is_empty() {
+                "(none)".to_owned()
+            } else {
+                udp_analyzers.join(", ")
+            }
+        );
+        for warning in warnings {
+            println!("  Warning       : {warning}");
+        }
+    }
+    Ok(())
+}
+
+fn run_fields(args: cli::FieldsArgs) -> Result<(), Error> {
+    let analyzer_filter = args.analyzer.as_deref().map(str::to_ascii_lowercase);
+    let groups = FIELD_GROUPS
+        .iter()
+        .filter(|group| match args.proto {
+            Some(cli::ProtoFilter::Tcp) => group.proto.contains("tcp"),
+            Some(cli::ProtoFilter::Udp) => group.proto.contains("udp"),
+            None => true,
+        })
+        .filter(|group| {
+            analyzer_filter
+                .as_deref()
+                .is_none_or(|needle| group.analyzer.eq_ignore_ascii_case(needle))
+        })
+        .collect::<Vec<_>>();
+    if groups.is_empty() {
+        return Err("no field groups matched the given filters".into());
+    }
+    if args.json {
+        let payload = groups
+            .iter()
+            .map(|group| {
+                serde_json::json!({
+                    "analyzer": group.analyzer,
+                    "proto": group.proto,
+                    "fields": group.fields,
+                })
+            })
+            .collect::<Vec<_>>();
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        for group in groups {
+            println!("[{} ({})]", group.analyzer, group.proto);
+            for field in group.fields {
+                println!("  {field}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
-fn run_nfqueue(args: &[String]) -> Result<(), Error> {
+fn run_nfqueue(args: cli::NfqueueArgs) -> Result<(), Error> {
     use rustgfw_core::KernelPolicy;
     use rustgfw_linux::nft::{DynamicOffload, Hook, NftPolicy, Plan};
     use std::sync::{
@@ -533,37 +744,28 @@ fn run_nfqueue(args: &[String]) -> Result<(), Error> {
         atomic::{AtomicBool, Ordering},
     };
 
-    if args.len() < 2 {
-        return Err("usage: rustgfw nfqueue <queue> <accept|drop> [rules...]".into());
+    let options = Options::from_args(args.policy, args.rules, args.limits)?;
+    let hook = args.nft.map(|hook| match hook {
+        cli::NftHookArg::Input => Hook::Input,
+        cli::NftHookArg::Output => Hook::Output,
+        cli::NftHookArg::Forward => Hook::Forward,
+    });
+    if args.ctmark.is_some() && hook.is_none() {
+        return Err("--ctmark requires --nft".into());
     }
-    let number: u16 = args[0].parse()?;
-    let options = Options::parse(&args[1], &args[2..])?;
-    let hook = options
-        .nft_hook
-        .as_deref()
-        .map(|hook| match hook {
-            "input" => Ok(Hook::Input),
-            "output" => Ok(Hook::Output),
-            "forward" => Ok(Hook::Forward),
-            _ => Err("nft hook must be input, output or forward"),
-        })
-        .transpose()?;
-    if options.ctmark.is_some() && hook.is_none() {
-        return Err("ctmark requires a managed nft hook".into());
-    }
-    let dynamic = options
+    let dynamic = args
         .ctmark
         .map_or(DynamicOffload::IdSet, DynamicOffload::ConntrackMark);
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
-    let mut backend = rustgfw_linux::NfQueue::open(number)?;
-    let mut kernel = NftPolicy::new("/usr/sbin/nft");
+    let mut backend = rustgfw_linux::NfQueue::open(args.queue)?;
+    let mut kernel = NftPolicy::new(args.nft_bin);
     let installed = hook
         .map(|hook| {
             kernel.install(&Plan {
                 hook,
-                queue: number,
+                queue: args.queue,
                 rules: rustgfw_core::offload::compile(&options.rules),
                 dynamic,
                 bypass_without_listener: false,
@@ -572,7 +774,7 @@ fn run_nfqueue(args: &[String]) -> Result<(), Error> {
         .transpose()?;
     if let Some(handle) = &installed {
         eprintln!("installed nft table {}", handle.table_name());
-        if let Some(mask) = options.ctmark {
+        if let Some(mask) = args.ctmark {
             backend.set_mark_offload(mask);
         } else if let Err(error) = backend.set_dynamic_table(handle.table_name()) {
             kernel.revoke(handle)?;
@@ -617,34 +819,18 @@ fn run_nfqueue(args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn run_nfqueue(_: &[String]) -> Result<(), Error> {
-    Err("NFQUEUE requires Linux".into())
-}
-
 #[cfg(target_os = "windows")]
-fn run_windivert(args: &[String]) -> Result<(), Error> {
+fn run_windivert(args: cli::WinDivertArgs) -> Result<(), Error> {
     use rustgfw_windows::{
         Layer, WinDivert, dynamic::FlowBlocker, static_drop_filter, wfp::WfpPolicy,
     };
 
-    if args.len() < 3 {
-        return Err(
-            "usage: rustgfw windivert <dll> <network|forward> <accept|drop> [rules...]".into(),
-        );
-    }
-    let layer = match args[1].as_str() {
-        "network" => Layer::Network,
-        "forward" => Layer::Forward,
-        _ => return Err("WinDivert layer must be network or forward".into()),
+    let layer = match args.layer {
+        cli::WinDivertLayerArg::Network => Layer::Network,
+        cli::WinDivertLayerArg::Forward => Layer::Forward,
     };
-    let options = Options::parse(&args[2], &args[3..])?;
-    if options.nft_hook.is_some() {
-        return Err("nft= is only available with NFQUEUE".into());
-    }
-    if options.ctmark.is_some() {
-        return Err("ctmark= is only available with NFQUEUE".into());
-    }
+    let options = Options::from_args(args.policy, args.rules, args.limits)?;
+    let dll_path = args.dll.to_string_lossy();
     // Valid ICMP is always accepted by the transport/DPI policy when the
     // default is Accept. Leave it on the native path: WinDivert cannot
     // reinject some inbound ICMP/ICMPv6 packets. Fragments still reach the
@@ -655,7 +841,7 @@ fn run_windivert(args: &[String]) -> Result<(), Error> {
         "true"
     };
     let dynamic = if matches!(layer, Layer::Network) && options.needs_wfp_flow_offload() {
-        match FlowBlocker::start(&args[0]) {
+        match FlowBlocker::start(dll_path.as_ref()) {
             Ok(blocker) => Some(blocker),
             Err(error) => {
                 eprintln!("WFP dynamic offload unavailable: {error}; using WinDivert policy");
@@ -665,7 +851,7 @@ fn run_windivert(args: &[String]) -> Result<(), Error> {
     } else {
         None
     };
-    let mut io = WinDivert::open(&args[0], layer, packet_filter)?;
+    let mut io = WinDivert::open(dll_path.as_ref(), layer, packet_filter)?;
     if let Some(blocker) = &dynamic {
         io.set_dynamic_offload(blocker.sender());
     }
@@ -708,44 +894,29 @@ fn run_windivert(args: &[String]) -> Result<(), Error> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn run_windivert(_: &[String]) -> Result<(), Error> {
-    Err("WinDivert requires Windows".into())
-}
-
-fn parse_rule(text: &str) -> Result<Rule, Error> {
-    use rustgfw_core::packet::Protocol;
-    let fields: Vec<_> = text.split(':').collect();
-    if fields.len() != 3 {
-        return Err(format!("invalid rule: {text}; expected protocol:port:action").into());
-    }
-    let protocol = match fields[0] {
-        "tcp" => Some(Protocol::Tcp),
-        "udp" => Some(Protocol::Udp),
-        "any" => None,
-        _ => return Err(format!("unknown protocol: {}", fields[0]).into()),
-    };
-    let port = if fields[1] == "any" {
-        None
-    } else {
-        Some(fields[1].parse()?)
-    };
-    let verdict = match fields[2] {
-        "accept" => Verdict::Accept,
-        "drop" => Verdict::Drop,
-        _ => return Err(format!("unknown action: {}", fields[2]).into()),
-    };
-    Ok(Rule {
-        protocol,
-        port,
-        verdict,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustgfw_core::{FlowScope, Packet, Policy};
+
+    fn options_from_engine_cli(extra: &[&str]) -> Result<Options, Error> {
+        #[cfg(target_os = "linux")]
+        let subcommand = "nfqueue";
+        #[cfg(target_os = "windows")]
+        let subcommand = "windivert";
+        let mut argv = vec!["rustgfw", subcommand];
+        argv.extend_from_slice(extra);
+        let parsed = cli::Cli::try_parse_from(argv)?;
+        match parsed.command {
+            #[cfg(target_os = "linux")]
+            cli::Command::Nfqueue(args) => Options::from_args(args.policy, args.rules, args.limits),
+            #[cfg(target_os = "windows")]
+            cli::Command::Windivert(args) => {
+                Options::from_args(args.policy, args.rules, args.limits)
+            }
+            _ => unreachable!(),
+        }
+    }
 
     #[test]
     fn dependent_rules_remember_prior_udp_packets_and_resolve_priority() {
@@ -763,7 +934,7 @@ mod tests {
             bytes[28..].copy_from_slice(payload);
             bytes
         };
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[
                 {"id":"drop_after_hello","requires":"hello","expr":"payload == world","action":"drop_packet","priority":5},
@@ -795,7 +966,7 @@ mod tests {
             Verdict::Accept
         );
 
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[
                 {"id":"drop_after_hello","requires":"hello","expr":"payload == world","action":"drop_packet"},
@@ -818,7 +989,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn expression_only_flow_blocks_enable_wfp_offload() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         assert!(!options.needs_wfp_flow_offload());
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"tls_block","expr":"proto == tcp && tls.sni == blocked.test","action":"block"}]}"#,
@@ -861,25 +1032,32 @@ mod tests {
             scope: FlowScope::default(),
             capture_time: None,
         };
-        for (limit, expected) in [(16, Verdict::Accept), (64, Verdict::DropFlow)] {
-            let args = [
-                "http-host=blocked.test".to_owned(),
-                format!("http-header-bytes={limit}"),
-                "inspect-flows=1".to_owned(),
-                "transport-flows=0".to_owned(),
-                "flow-idle-seconds=60".to_owned(),
-                "reorder-bytes=1024".to_owned(),
-            ];
-            let mut policy = Options::parse("accept", &args).unwrap().into_policy();
+        for (limit, expected) in [("16", Verdict::Accept), ("64", Verdict::DropFlow)] {
+            let mut policy = options_from_engine_cli(&[
+                "--http-host",
+                "blocked.test",
+                "--http-header-bytes",
+                limit,
+                "--inspect-flows",
+                "1",
+                "--transport-flows",
+                "0",
+                "--flow-idle",
+                "60",
+                "--reorder-bytes",
+                "1k",
+            ])
+            .unwrap()
+            .into_policy();
             assert_eq!(policy.evaluate(packet), expected);
         }
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"web_substring","expr":"proto == tcp && http.host contains LOCKED","action":"block"}]}"#,
         )
         .unwrap();
         assert_eq!(options.into_policy().evaluate(packet), Verdict::DropFlow);
-        assert!(Options::parse("accept", &["flow-idle-seconds=0".into()]).is_err());
+        assert!(options_from_engine_cli(&["--flow-idle", "0"]).is_err());
     }
 
     #[test]
@@ -908,9 +1086,8 @@ mod tests {
         let second = b"0-OpenSSH_9.9 comments\r\n";
         let first_packet = tcp(100, first);
         let second_packet = tcp(100 + first.len() as u32, second);
-        for (limit, expected) in [(1024, Verdict::DropFlow), (8, Verdict::Accept)] {
-            let mut options =
-                Options::parse("accept", &[format!("ssh-banner-bytes={limit}")]).unwrap();
+        for (limit, expected) in [("1024", Verdict::DropFlow), ("8", Verdict::Accept)] {
+            let mut options = options_from_engine_cli(&["--ssh-banner-bytes", limit]).unwrap();
             options.expr_rules = rules.clone();
             let mut policy = options.into_policy();
             let evaluate = |policy: &mut dyn Policy, bytes: &[u8]| {
@@ -951,16 +1128,19 @@ mod tests {
             scope: FlowScope::default(),
             capture_time: None,
         };
-        for (limit, expected) in [(16, Verdict::Accept), (64, Verdict::DropFlow)] {
-            let args = [
-                "dns-name=example.com".to_owned(),
-                format!("dns-message-bytes={limit}"),
-            ];
-            let mut policy = Options::parse("accept", &args).unwrap().into_policy();
+        for (limit, expected) in [("16", Verdict::Accept), ("64", Verdict::DropFlow)] {
+            let mut policy = options_from_engine_cli(&[
+                "--dns-name",
+                "example.com",
+                "--dns-message-bytes",
+                limit,
+            ])
+            .unwrap()
+            .into_policy();
             assert_eq!(policy.evaluate(packet), expected);
         }
-        assert!(Options::parse("accept", &["tls-buffer-bytes=0".into()]).is_err());
-        assert!(Options::parse("accept", &["dns-message-bytes=0".into()]).is_err());
+        assert!(options_from_engine_cli(&["--tls-buffer-bytes", "0"]).is_err());
+        assert!(options_from_engine_cli(&["--dns-message-bytes", "0"]).is_err());
     }
 
     #[test]
@@ -979,7 +1159,8 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let options = Options::parse("accept", &[format!("rules-file={}", path.display())]);
+        let path_str = path.to_string_lossy().into_owned();
+        let options = options_from_engine_cli(&["--rules", &path_str]);
         std::fs::remove_file(&path).unwrap();
         let mut policy = options.unwrap().into_policy();
 
@@ -1086,7 +1267,7 @@ mod tests {
             bytes
         };
         let source = r#"{"rules":[{"id":"aaaa_query","expr":"proto == udp && dns.qname == example.test && dns.qtype == 28 && fresh.dns.qr == query","action":"drop_packet"},{"id":"nxdomain_response","expr":"proto == udp && dns.qname == example.test && fresh.dns.rcode == 3","action":"drop_packet"},{"id":"address_answer","expr":"proto == udp && dns.qname == example.test && fresh.dns.answer_ipv4 in 203.0.113.0/24","action":"drop_packet"}]}"#;
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(source).unwrap();
         let mut policy = options.into_policy();
         let mut evaluate = |bytes: &[u8]| {
@@ -1157,7 +1338,7 @@ mod tests {
         packet[33] = 0x18;
         packet[40..].copy_from_slice(&payload);
         let source = r#"{"rules":[{"id":"paired_question","expr":"proto == tcp && dns.qname == blocked.test && dns.qtype == 28","action":"block"}]}"#;
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(source).unwrap();
         let mut policy = options.into_policy();
         assert_eq!(
@@ -1171,7 +1352,7 @@ mod tests {
             Verdict::Accept
         );
         packet[first_qtype_offset..first_qtype_offset + 2].copy_from_slice(&28u16.to_be_bytes());
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(source).unwrap();
         let mut policy = options.into_policy();
         assert_eq!(
@@ -1190,7 +1371,7 @@ mod tests {
     fn udp_shape_expression_uses_early_ciphertext_behavior() {
         use rustgfw_core::{FlowScope, Packet, Policy};
 
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"random_fragments","expr":"proto == udp && fresh.udp_shape.fragmented_random_candidate == true && udp_shape.origin_first_varied_lengths == true && udp_shape.origin_first_random_like_packets >= 2 && udp_shape.origin_first_run == 2 && udp_shape.first_entropy_milli >= 4500 && fresh.udp_shape.origin_first_span_us <= 5000","action":"drop_packet"}]}"#,
         )
@@ -1236,7 +1417,7 @@ mod tests {
     fn udp_short_header_shape_expression_counts_initial_datagrams() {
         use rustgfw_core::{FlowScope, Packet, Policy};
 
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"short_header_shape","expr":"proto == udp && udp_shape.packet_count == 4 && fresh.udp_shape.short_header_fixed_bit_packets >= 4","action":"drop_packet"}]}"#,
         )
@@ -1274,7 +1455,7 @@ mod tests {
 
     #[test]
     fn wireguard_expression_correlates_directions_without_stale_fields() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[
                 {"id":"stale_sender","expr":"wireguard.sender_index == 99 && wireguard.type == data","action":"block"},
@@ -1341,7 +1522,7 @@ mod tests {
 
     #[test]
     fn openvpn_expression_requires_reverse_reset_and_uses_current_opcode() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[
                 {"id":"handshake","expr":"openvpn.stage == handshake && openvpn.client_reset == 7 && openvpn.server_reset == 8","action":"drop_packet"},
@@ -1396,7 +1577,7 @@ mod tests {
 
     #[test]
     fn openvpn_tcp_expression_waits_for_split_reverse_reset() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"openvpn_tcp","expr":"proto == tcp && openvpn.stage == handshake && openvpn.client_reset == 7 && openvpn.server_reset == 8","action":"block"}]}"#,
         )
@@ -1456,7 +1637,7 @@ mod tests {
 
     #[test]
     fn socks_expression_matches_fragmented_proxy_target() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"expressions":{
                 "proxy_target":"socks.target_type == domain && socks.target_host == blocked.test",
@@ -1534,7 +1715,7 @@ mod tests {
             }
             bytes
         }
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"h2_stream","expr":"http2.path == /two && fresh.http2.status == 404","action":"block"}]}"#,
         )
@@ -1572,7 +1753,7 @@ mod tests {
             Verdict::DropFlow
         );
 
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[
                 {"id":"error_on_requested_stream","scope":"http2.stream_id","requires":"requested","expr":"fresh.http2.status == 404","action":"block"},
@@ -1619,7 +1800,7 @@ mod tests {
             bytes[40..].copy_from_slice(payload);
             bytes
         }
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"mux_h2_target","expr":"sing_mux.protocol == h2mux && fresh.sing_mux.host == example.org && http2.method == CONNECT && http2.authority == localhost","action":"block"}]}"#,
         )
@@ -1684,7 +1865,7 @@ mod tests {
             bytes.extend(443u16.to_be_bytes());
             bytes
         }
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"mux_target","expr":"sing_mux.protocol == smux && fresh.sing_mux.host == example.org && sing_mux.port == 443","action":"block"}]}"#,
         )
@@ -1713,7 +1894,7 @@ mod tests {
 
     #[test]
     fn tls_alpn_expression_enables_inspection_without_sni() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"http_2_offer","expr":"proto == tcp && fresh.tls.alpn == h2 && tls.ech_extension == false && tls.client_cipher_suite == 0x1301 && tls.client_extension == 0x0010 && tls.client_supported_group == 0x001d && tls.client_signature_algorithm == 0x0804 && tls.client_key_share_group == 0x001d","action":"block"}]}"#,
         )
@@ -1759,7 +1940,7 @@ mod tests {
 
     #[test]
     fn tls_expression_combines_client_and_server_hello() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"selected_tls","expr":"proto == tcp && tls.alpn == h2 && tls.supported_version == 0x0304 && tls.ech_extension == true && fresh.tls.server_version == 0x0304 && tls.server_cipher == 0x1301","action":"block"}]}"#,
         )
@@ -1822,7 +2003,7 @@ mod tests {
 
     #[test]
     fn http_upgrade_rule_requires_server_selection() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"websocket_upgrade","expr":"proto == tcp && http.upgrade_offer == websocket && fresh.http.upgrade_selected == websocket && fresh.http.status == 101","action":"block"}]}"#,
         )
@@ -1876,7 +2057,7 @@ mod tests {
 
     #[test]
     fn http_expression_combines_request_and_response_fields() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"failed_request","expr":"proto == tcp && http.method == GET && http.target == /blocked && http.status >= 400","action":"block"}]}"#,
         )
@@ -1981,7 +2162,7 @@ mod tests {
             let source = format!(
                 r#"{{"rules":[{{"id":"paired","expr":"{expression}","action":"block"}}]}}"#
             );
-            let mut options = Options::parse("accept", &[]).unwrap();
+            let mut options = Options::default_accept();
             options.expr_rules = expr_config::compile(&source).unwrap();
             let mut policy = options.into_policy();
             let mut evaluate = |bytes: &[u8]| {
@@ -2003,7 +2184,7 @@ mod tests {
 
     #[test]
     fn http_expression_keeps_pipelined_request_fields_together() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"post_target","expr":"proto == tcp && http.method == POST && http.host == blocked.test","action":"block"}]}"#,
         )
@@ -2048,7 +2229,7 @@ mod tests {
 
     #[test]
     fn vless_expression_matches_fragmented_raw_request() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"raw_vless_target","expr":"proto == tcp && vless.candidate == true && vless.command == tcp && vless.target_host == blocked.test && vless.target_port == 443","action":"block"}]}"#,
         )
@@ -2094,7 +2275,7 @@ mod tests {
     fn decoded_stream_reuses_vless_analyzer_and_expression() {
         use rustgfw_core::{FlowScope, inspect::DecodedStream};
 
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"inner_vless_target","expr":"proto == tcp && vless.candidate == true && vless.target_host == blocked.test","action":"block"}]}"#,
         )
@@ -2122,7 +2303,7 @@ mod tests {
 
     #[test]
     fn tcp_shape_expression_uses_raw_packets_and_ignores_retransmission() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"early_burst","expr":"proto == tcp && tcp_shape.first_random_like == true && fet.candidate == true && tcp_shape.packet_count == 3 && tcp_shape.handshake_rtt_us == 10000 && tcp_shape.size_trigram == \"1,-2,-2\" && fresh.tcp_shape.timed_bursts == \"100,-500\" && tcp_shape.first_reply_delay_us >= 30000 && fresh.tcp_shape.last_gap_us >= 10000","action":"block"}]}"#,
         )
@@ -2200,7 +2381,7 @@ mod tests {
 
     #[test]
     fn tcp_rtt_expression_uses_ack_and_three_response_rounds() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"rtt_gap","expr":"proto == tcp && fresh.tcp_rtt.diff_us >= 40000 && tcp_rtt.completed_pairs == 3 && tcp_rtt.transport_samples == 3","action":"block"}]}"#,
         )
@@ -2295,7 +2476,7 @@ mod tests {
             bytes
         };
         let evaluate = |payload: &[u8]| {
-            let mut options = Options::parse("accept", &[]).unwrap();
+            let mut options = Options::default_accept();
             options.expr_rules = expr_config::compile(expression).unwrap();
             let mut policy = options.into_policy();
             let packet = tcp(payload);
@@ -2314,7 +2495,7 @@ mod tests {
 
     #[test]
     fn trojan_sequence_combines_with_fet_expression() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"expressions":{
                 "tls_like":"fet.tls_http_prefix == true",
@@ -2370,7 +2551,7 @@ mod tests {
     fn dtls_expression_reassembles_real_client_hello() {
         use rustgfw_core::{FlowScope, Packet, Policy};
 
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"dtls_sni","expr":"proto == udp && fresh.dtls.sni == dtls.example && dtls.alpn == h2 && dtls.client_session_id_len == 0 && dtls.client_compression_methods == 0x00","action":"drop_packet"}]}"#,
         )
@@ -2416,7 +2597,7 @@ mod tests {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("references/opengfw/analyzer/udp/testdata/quic-ngtcp2-1.11-0.bin");
         let payload = std::fs::read(fixture).unwrap();
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"quic_sni","expr":"proto == udp && fresh.quic.sni == ngtcp2.sniff.test && quic.transport_parameter_id == 0xf && quic.disable_active_migration exists","action":"drop_packet"}]}"#,
         )
@@ -2451,7 +2632,7 @@ mod tests {
 
     #[test]
     fn tcp_only_expression_does_not_consume_udp_flow_capacity() {
-        let mut options = Options::parse("accept", &[]).unwrap();
+        let mut options = Options::default_accept();
         options.inspect_limits.max_flows = 0;
         options.expr_rules = expr_config::compile(
             r#"{"rules":[{"id":"web","expr":"proto == tcp && http.host == blocked.test","action":"block"}]}"#,

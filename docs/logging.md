@@ -2,7 +2,7 @@
 
 核心使用 `tracing` 发布结构化事件，不持有文件或控制台输出句柄。调用核心 API 的程序可以安装自己的 subscriber；仓库里的 `rustgfw` 命令行程序默认把日志写到标准错误，默认级别为 `info`。
 
-用 `RUST_LOG` 调整级别，例如 `RUST_LOG=rustgfw_core=debug` 可查看规则命中与最终裁决，`RUST_LOG=warn` 只显示警告与错误。设置 `RUSTGFW_LOG_FORMAT=json` 可得到每行一个 JSON 事件；默认 `text`。这些环境变量由命令行程序读取，不改变核心 API。
+可用 `--log-level` 或环境变量 `RUST_LOG` 调整级别，例如 `--log-level rustgfw_core=debug`（或 `RUST_LOG=rustgfw_core=debug`）查看规则命中与最终裁决，`--log-level warn` 只显示警告与错误。可用 `--log-format json` 或环境变量 `RUSTGFW_LOG_FORMAT=json` 得到每行一个 JSON 事件；默认 `text`。命令行参数与环境变量均由 CLI 读取，不改变核心 API。
 
 规则图在某条规则首次命中时发出 `debug` 事件 `rule hit recorded`，包含 `flow_id`、`event_seq`、`rule_id`、`scope` 及可用的 `stream_scope`；同一命中不会在后续包反复记录。选出动作后发出 `debug` 事件 `application rule matched`，其中 `priority`、`candidates` 和 `via` 分别表示生效优先级、当前候选动作数和满足依赖的规则 ID。`||` 依赖只记录实际采用的第一个成立分支。
 

@@ -1,5 +1,5 @@
 //! Line-delimited decoded QUIC stream input for rule validation and adapters.
-use super::{Error, Options};
+use super::{Error, Options, cli};
 use rustgfw_core::{FlowScope, Verdict, inspect::DecodedStream};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -50,19 +50,14 @@ struct Output {
     verdict: &'static str,
 }
 
-pub(super) fn run(args: &[String]) -> Result<(), Error> {
-    let options = Options::parse("accept", args)?;
+pub(super) fn run(args: cli::DecodedHttp3Args) -> Result<(), Error> {
+    let rules = cli::RuleArgs {
+        rules: Some(args.rules),
+        ..cli::RuleArgs::default()
+    };
+    let options = Options::from_args(cli::PolicyArg::Accept, rules, args.limits)?;
     if options.expr_rules.is_empty() {
-        return Err("decoded-http3 requires rules-file with expression rules".into());
-    }
-    if !options.rules.is_empty()
-        || !options.http_hosts.is_empty()
-        || !options.tls_sni.is_empty()
-        || !options.dns_names.is_empty()
-        || options.nft_hook.is_some()
-        || options.ctmark.is_some()
-    {
-        return Err("decoded-http3 accepts expression rules and inspection limits only".into());
+        return Err("decoded-http3 requires a rules file with at least one expression rule".into());
     }
     let mut policy = options.into_policy();
     let stdin = io::stdin();

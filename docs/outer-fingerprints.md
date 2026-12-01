@@ -28,7 +28,7 @@ TCP 序列按照**包到达顺序**记录，不是 TCP 重组后的字节块大�
 
 这些字段均只描述外层可观测行为，不输出代理身份布尔值。正常 HTTPS 登录 POST 后连续请求小型 API、高 TTFB 慢后端或周期性保活连接，各自可能触发其中某一维度（例如慢后端可拉大 `tcp_rtt.sustained_diff_us`）；规则应把结构特征与跨层时序特征组合使用，并在代表性正常流量上验证误报后再启用阻断。
 
-**TCP 重组乱序预算（`reorder_bytes`）提示**：由于 `TlsBehavior` 会在最多 2048 条应用数据记录内持续挂载在 TCP 重组流上，广域网抖动或随机丢包重传可能让单个 16 KiB TLS 记录及紧随突发在乱序队列中超过默认的 `InspectLimits::default().reorder_bytes`（`16384` 字节），触发 `TCP reassembly failed` 并按 fail-closed 语义阻断正常连接。启用长窗口 `tls_behavior.*` 规则时，应在命令行或配置中调大 `reorder-bytes`（例如 `reorder-bytes=131072`）。
+**TCP 重组乱序预算（`reorder_bytes`）提示**：由于 `TlsBehavior` 会在最多 2048 条应用数据记录内持续挂载在 TCP 重组流上，广域网抖动或随机丢包重传可能让单个 16 KiB TLS 记录及紧随突发在乱序队列中超过默认的 `InspectLimits::default().reorder_bytes`（`16384` 字节），触发 `TCP reassembly failed` 并按 fail-closed 语义阻断正常连接。启用长窗口 `tls_behavior.*` 规则时，应在命令行或配置中调大 `--reorder-bytes`（例如 `--reorder-bytes 128k`）。
 
 这是按论文方法做的**实验性特征提取**，没有移植其带标签的序贯假设检验及先验分布。实际相关峰也可能来自普通服务端处理、复用流的交错、重传、ACK 合并或 CDN 距离；`tcp_rtt.diff_us` 可在表达式中同 TCP 外层字段组合，不能单独作为代理身份判定。当前把建流时首先看到的方向当作请求方向，仅按到达顺序处理包；中途接入、部分重叠重传与重排仍需标注抓包验证。
 

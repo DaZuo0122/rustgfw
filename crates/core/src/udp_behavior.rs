@@ -322,7 +322,7 @@ impl UdpBehavior {
     ) {
         let gap_limit = self.burst_gap_us();
         if !reverse {
-            if length >= 100 {
+            if length >= 96 {
                 let extend = self.pending_turn.is_some_and(|turn| {
                     turn.first_tiny_server_time.is_none()
                         && !turn.data_seen
@@ -359,10 +359,10 @@ impl UdpBehavior {
         let Some(turn) = self.pending_turn.as_mut() else {
             return;
         };
-        if turn.client_bytes < 180 || turn.data_seen {
+        if turn.client_bytes < 96 || turn.data_seen {
             return;
         }
-        if length <= 115 && turn.first_tiny_server_time.is_none() {
+        if length <= 95 && turn.first_tiny_server_time.is_none() {
             turn.first_tiny_server_time = capture_time;
             if let Some(rtt) = capture_time
                 .zip(turn.client_end_time)
@@ -374,7 +374,7 @@ impl UdpBehavior {
                     median_u64(&self.ack_rtts),
                 ));
             }
-        } else if length >= 160 {
+        } else if length >= 115 {
             turn.data_seen = true;
             if let Some(rtt) = capture_time
                 .zip(turn.client_end_time)
@@ -414,7 +414,7 @@ impl UdpBehavior {
         capture_time: Option<CaptureTime>,
         observations: &mut Vec<Observation>,
     ) {
-        if length < 120 || self.timed_data.len() >= MAX_CORR_PACKETS {
+        if length < 96 || self.timed_data.len() >= MAX_CORR_PACKETS {
             return;
         }
         let Some(time) = capture_time else {
@@ -949,6 +949,108 @@ mod tests {
                 .parse::<usize>()
                 .unwrap()
                 >= 2
+        );
+    }
+
+    #[test]
+    fn detects_small_packet_udp_relay_with_quic_delayed_ack() {
+        let mut analyzer = UdpBehavior::default();
+        let mut events = vec![
+            // Outer QUIC handshake (down RTT = 6ms, up RTT = 6ms)
+            (false, quic_initial(1280), 0),
+            (true, quic_initial(1280), 6_000),
+            (false, quic_short(75), 12_000),
+            (true, quic_short(308), 18_000),
+        ];
+        // Six small non-TLS DNS-like UDP-relay turns (110B query -> 28B delayed ACK at +29ms -> 150B reply at +48ms)
+        let mut t = 60_000u64;
+        for _ in 0..6 {
+            events.push((false, quic_short(110), t));
+            events.push((true, quic_short(28), t + 29_000));
+            events.push((true, quic_short(150), t + 48_000));
+            t += 120_000;
+        }
+        let obs = feed_all(&mut analyzer, &events);
+        assert_eq!(value(&obs, "udp_behavior.nested_handshake_turns"), None);
+        assert!(
+            value(&obs, "udp_behavior.ack_before_data_turns")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+                >= 5
+        );
+        assert!(
+            value(&obs, "udp_behavior.ack_data_gap_median_us")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >= 15_000
+        );
+        assert!(
+            value(&obs, "udp_behavior.sustained_rtt_diff_us")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >= 12_000
+        );
+        assert!(
+            value(&obs, "udp_behavior.sustained_rtt_ratio_milli")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >= 1_400
+        );
+    }
+
+    #[test]
+    fn detects_migrated_midstream_1rtt_proxy_without_initial() {
+        let mut analyzer = UdpBehavior::default();
+        // Migrated 5-tuple starts directly with 1-RTT Short Header packets (no QUIC Initial)
+        let events = vec![
+            (false, quic_short(59), 0),
+            (true, quic_short(32), 6_000),
+            (false, quic_short(29), 18_000),
+            (true, quic_short(26), 24_000),
+            // Inner TLS session #1 on migrated path
+            (false, quic_short(119), 50_000),
+            (false, quic_short(1439), 50_300),
+            (true, quic_short(27), 56_000),
+            (true, quic_short(1441), 102_000),
+            (true, quic_short(1055), 102_300),
+            (false, quic_short(182), 112_000),
+            (true, quic_short(27), 118_000),
+            (true, quic_short(1441), 162_000),
+            // Inner TLS session #2 on migrated path
+            (false, quic_short(1350), 220_000),
+            (true, quic_short(28), 226_000),
+            (true, quic_short(1441), 274_000),
+            (true, quic_short(1120), 274_400),
+            (false, quic_short(190), 284_000),
+            (true, quic_short(27), 290_000),
+            (true, quic_short(1280), 336_000),
+        ];
+        let obs = feed_all(&mut analyzer, &events);
+        assert_eq!(value(&obs, "udp_behavior.quic_initial_seen"), Some("false"));
+        assert!(
+            value(&obs, "udp_behavior.nested_handshake_turns")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+                >= 2
+        );
+        assert!(
+            value(&obs, "udp_behavior.ack_before_data_turns")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+                >= 3
+        );
+        assert!(
+            value(&obs, "udp_behavior.sustained_rtt_diff_us")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >= 15_000
         );
     }
 }

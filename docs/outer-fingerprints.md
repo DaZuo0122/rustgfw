@@ -60,6 +60,14 @@ Salamander 重复样本中有一轮的前两包未同时通过严格的随机外
 
 每个字段的观察值属于外层数据报，不要求 MITM。包长序列只保留前 16 个数据报，并以首个看到的方向为正；在中途开始抓包时，正方向不一定是客户端。`udp_shape.gaps_us`、`last_gap_us`、`origin_first_span_us` 和 `first_reply_delay_us` 与 TCP 同义，可用于检验 Gecko 首轮分片的时间聚集性。
 
+`UdpBehavior` 按需观察同一 UDP 五元组的前 2048 个数据报（不依赖公开 Initial 或 MITM，覆盖标准 QUIC 及 Salamander/Gecko 等混淆外层）。它先从首轮双向交换估计外层握手下行与往返时间（`udp_behavior.outer_downstream_rtt_us`、`udp_behavior.outer_rtt_us`），并在跳过外层握手（标准 QUIC 等首个客户端 1-RTT 短首部包，并忽略握手后迟到或重传的 QUIC 长首部包；混淆 UDP 跳过首轮服务端与客户端握手突发）后，以有界状态持续提取三类跨层行为特征。在等待首个服务端响应期间若客户端重传 QUIC Initial（或隔 50 毫秒以上重发不透明首包），分析器会刷新客户端起始时间；若单次握手丢包仍导致外层握手 RTT 异常拉长，一旦积累至少 3 个后握手独立 ACK RTT 样本且握手 RTT 超过其中位数 2–3 倍，内部基准会自动回退至后握手 ACK RTT，避免单次握手 PTO 异常值永久污染整条流：
+
+1. **独立 QUIC ACK 与代理数据时间差**：当客户端发出较长突发（累计 `>= 180` 字节）且在下一个 `>= 60` 字节的客户端请求到达前，若服务端先回发极短独立 ACK 包（`<= 115` 字节），随后间隔至少 `max(8ms, effective_down_rtt / 2)` 才回发实质数据报（`>= 160` 字节），则计入 `udp_behavior.ack_before_data_turns` 并报告 `ack_rtt_median_us`、`data_rtt_median_us` 与 `ack_data_gap_median_us`。普通直连 HTTP/3 通常把 ACK 与响应合并发出；而 QUIC 代理（Hysteria2 plain/Salamander/Gecko、TUIC v5）需等待代理到远端目标的额外往返，代理侧 QUIC 栈会先回发独立 ACK。
+2. **UDP 跨层拉普拉斯时序相关**：对握手后前 256 个实质数据报（`>= 120` 字节）按最近三组出入轮次计算最大相关延迟峰，相对有效下行传输 RTT 基准输出多轮有效估计的中位数 `udp_behavior.sustained_rtt_diff_us` 与 `udp_behavior.sustained_rtt_ratio_milli`。
+3. **TLS-in-QUIC 滑窗嵌套握手轮次**：忽略小于 100 字节的独立 ACK，按 RTT 自适应窗口（3–15 毫秒）把实质数据报合并为长度 10 的固定环窗突发；持续检测“ClientHello 量级突发（220–4800 字节，允许中间跳过一条 `<= 450` 字节的外层 NewSessionTicket/认证应答）→ 证书链量级服务端突发（1220–5800 字节、不超过 6 个数据报）→ 紧随其后的客户端实质回应（`>= 100` 字节）→ 后续服务端突发”，累计 `udp_behavior.nested_handshake_turns`、`slow_nested_handshake_turns` 及首轮相对外层 RTT 延迟比 `first_nested_delay_rtt_milli`。
+
+上述字段仅描述外层 UDP/QUIC 行为，不输出具体代理身份布尔值。两类边界需在写规则时明确注意：其一，若直连 HTTP/3 客户端在同一连接上零间隔连续发送大量 1.4–2.6 KiB 的大 POST 请求、且直连后端自身具有 60+ 毫秒高 TTFB 慢处理并返回 1.4–3.6 KiB 响应，其外层包长与时间形态会与代理复用嵌套握手同构；其二，在严苛的 ISP UDP 令牌桶限速（policer）或深度缓冲（bufferbloat）环境下，直连 HTTP/3 上传可能偶发单独的 `ack_before_data` 信号，而大 POST 丢包重传与 GET 响应交错也可能在 1 倍外层 RTT 内偶发 2 轮几何上的 `nested_handshake_turns`。因此广域网/QoS 场景下的阻断规则应将 `udp_behavior.nested_handshake_turns >= 1` 与时序分离特征（`ack_before_data_turns >= 2 && ack_data_gap_median_us >= 15000` 或 `sustained_rtt_diff_us >= 15000 && sustained_rtt_ratio_milli >= 2000`）组合，而不要单凭裸 `nested_handshake_turns >= 2` 或裸 `ack_before_data_turns` 直接阻断。
+
 `Packet.capture_time` 保留来源：Linux NFQUEUE 有 `NFQA_TIMESTAMP` 时用内核包时间，否则用独立接收线程刚收到包时的单调时钟。`time_source` 为 `kernel`、`receive` 或 `none`。不同来源、缺失时间或时间倒退时，相应间隔记为 `?`，数值比较不会匹配。接收线程时间包含内核排队延迟，不能当作真实线上间隔；内核时间戳也受抓包点、时钟及转发路径影响。现阶段不把这些时间字段固化成协议判定阈值，先用带标签抓包校准。
 
 ## QUIC 传输参数数值

@@ -29,6 +29,7 @@ pub mod tcp_shape;
 pub mod tls;
 pub mod tls_behavior;
 pub mod trojan;
+pub mod udp_behavior;
 pub mod udp_shape;
 pub mod vless;
 pub(crate) mod wire_stats;

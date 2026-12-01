@@ -19,6 +19,7 @@ fn observation_field_possible(field: &str, protocol: Protocol) -> bool {
     if rustgfw_core::wireguard::FIELDS.contains(&field)
         || rustgfw_core::quic::FIELDS.contains(&field)
         || rustgfw_core::dtls::FIELDS.contains(&field)
+        || rustgfw_core::udp_behavior::FIELDS.contains(&field)
         || rustgfw_core::udp_shape::FIELDS.contains(&field)
         || rustgfw_core::http3::FIELDS.contains(&field)
     {
@@ -319,6 +320,12 @@ impl Options {
                     .iter()
                     .any(|field| rule.condition.references_field(field))
         });
+        let needs_udp_behavior = self.expr_rules.iter().any(|rule| {
+            eligible(rule, Protocol::Udp)
+                && rustgfw_core::udp_behavior::FIELDS
+                    .iter()
+                    .any(|field| rule.condition.references_field(field))
+        });
         let needs_openvpn_tcp = self.expr_rules.iter().any(|rule| {
             eligible(rule, Protocol::Tcp)
                 && rustgfw_core::openvpn::TCP_FIELDS
@@ -403,6 +410,11 @@ impl Options {
             needs_udp_shape.then(|| {
                 UdpStreamRule::new(None, || {
                     Box::new(rustgfw_core::udp_shape::UdpShape::default())
+                })
+            }),
+            needs_udp_behavior.then(|| {
+                UdpStreamRule::new(None, || {
+                    Box::new(rustgfw_core::udp_behavior::UdpBehavior::default())
                 })
             }),
         ]

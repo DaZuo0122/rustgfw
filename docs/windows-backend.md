@@ -1,15 +1,36 @@
-# Windows backend
+# Windows 后端
 
-`rustgfw windivert [--dll WinDivert.dll] [--layer network|forward] [--policy accept|drop] [-r rules.json] [--rule ...]` 使用与 Linux 相同的传输层规则、HTTP Host、TLS SNI 和 DNS 分析器。`network` 捕获本机收发，`forward` 捕获经过本机的包。WinDivert 2.2 负责抓包、裁决和原包重新注入；本机模式会尝试将 `DropFlow` 下沉到 WFP，无法下沉时由用户态后续逐包执行。
+Windows 平台提供 `windivert`（别名 `wd`）子命令，复用与 Linux 完全一致的传输层规则、协议分析器与表达式引擎：
 
-动态 WFP 监听在直接指定 HTTP Host、TLS SNI、DNS 名称，或表达式可能产生 `DropFlow` 时启动。表达式的 `block` 动作可阻断 TCP/UDP 流，TCP 上的 `drop_packet` 也会阻断整个流；仅用于 UDP 的逐包丢弃与载荷替换不会启动该监听。
+```powershell
+rustgfw windivert --dll WinDivert.dll --layer network --policy accept -r rules.json
+```
 
-WinDivert 的 `Recv` 把包从网络路径取出；接受必须调用 `Send` 重新注入。适配器保留完整的 80 字节 `WINDIVERT_ADDRESS`，使方向、接口和校验和标志随原包返回。丢弃不调用 `Send`。两个模式的用户态流都以双向五元组为作用域：WinDivert 的 `IfIdx/SubIfIdx` 描述收发接口，出站重注入时这些字段会被忽略，且连接两个方向未必走同一接口；按接口编号分流可能使请求和响应无法共享 `DropFlow` 结果。仅凭五元组仍可能混淆不同网络域中的重叠连接；需要可靠的 compartment 身份后才能进一步隔离。默认放行时，有效 ICMP/ICMPv6 直接走系统路径，分片仍进入引擎；这避免 WinDivert 对部分入站 ICMP 原包重注入失败而让引擎退出。默认丢弃仍捕获全部协议。在 `network` 与 `forward` 层使用同一决策接口。依据：[WinDivert 2.2 手册](https://reqrypt.org/windivert-doc.html)。
+- `--layer network`（默认）：捕获本机收发流量。
+- `--layer forward`：捕获经本机转发的流量。
 
-`network` 模式启动时，将有序规则开头连续的 `drop` 规则下沉到 WFP 本机连接授权层；遇到第一条 `accept` 就停止，避免改变优先顺序。协议与本机/对端端口分别匹配 IPv4/IPv6 的 `ALE_AUTH_CONNECT`、`ALE_AUTH_RECV_ACCEPT`，所有过滤器在一个事务中提交，动态会话结束即清除。WFP 初始化失败时记录原因并继续由 WinDivert 执行规则。此静态下沉尚未经过真实 WFP 流量测试。[各过滤层可用条件](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-conditions-available-at-each-filtering-layer)、[过滤器仲裁](https://learn.microsoft.com/en-us/windows/win32/fwp/filter-arbitration)。
+## 抓包与重注入机制
 
-`forward` 模式没有本机 socket 的 ALE 身份，而且 WFP `IPFORWARD` 层没有 TCP/UDP 端口条件。因此转发模式用优先级 1 的 WinDivert `DROP` 句柄执行同一段开头的静态丢弃规则；优先级 0 的普通句柄继续捕获其余包作用户态检查。静态句柄安装失败时仍由普通句柄逐包执行。WinDivert 的转发层与 Windows NAT 存在已知限制，实际转发部署需要单独验证。[WinDivert 过滤器、优先级与 DROP 标志](https://reqrypt.org/windivert-doc.html)。
+- 基于 WinDivert 2.2 DLL 实现收包、裁决与原包重注入，完整保留 80 字节 `WINDIVERT_ADDRESS`（方向、接口索引与校验和标志）。丢弃包时跳过 `Send`。
+- 默认放行策略（`--policy accept`）下，抓包过滤器为 `(not icmp and not icmpv6) or fragment`，让正常 ICMP/ICMPv6 走原生路径以避免 WinDivert 重注入部分入站 ICMP 包失败；分片仍进入引擎统一处理。默认丢弃时捕获全部协议。
+- 用户态流表目前按双向五元组隔离，以保留双向接口编号不一致时的跨包状态。
 
-`wfp::WfpPolicy` 还提供精确本机连接阻断规则的安装/撤销接口；每条流的两个方向同事务提交。`LocalFlow` 用 `LocalScope` 限定网络域：可指定 compartment ID，也可从系统单播地址表查找本机 IP 所属接口的 LUID。一个本机 IP 若对应多个接口或未找到接口，就不安装 WFP 动态规则，继续由 WinDivert 逐包裁决。过滤器还匹配双端地址、端口和协议；IPv4 地址和端口按 WFP 要求使用主机字节序。`flow::FlowEvents` 使用 WinDivert FLOW 层接收建立/删除事件，解析端点 ID、双端地址、协议和进程 ID；FLOW 事件不提供 compartment ID 或接口索引。启动时先打开 FLOW 监听，再打开网络包句柄。收到 `DropFlow` 后，工作线程只对已观察到唯一端点 ID 的同五元组安装规则；重叠端点出现时撤销该五元组已有的动态规则，端点删除时撤销其规则。FLOW 监听出错时关闭动态 WFP 会话，用户态继续裁决。监视句柄关闭时使用 `WinDivertShutdown(RECV)` 唤醒读取线程。动态过滤器增加 `IS_REAUTHORIZE` 条件：策略变更后已有 ALE 流的下一包重新授权时可阻断，而新连接首次授权不会命中遗留的过滤器。每条动态规则在安装 5 分钟后到期，工作线程每 30 秒检查一次；撤销后该连接继续由 WinDivert 逐包阻断，防止 FLOW 删除事件静默丢失时规则无限期残留。到期前的重授权仍可能受遗留规则影响，须经真实驱动和故障测试确认。转发包需要单独设计匹配范围。依据：[WinDivert FLOW 层与关闭语义](https://reqrypt.org/windivert-doc.html)、[WFP 各层可用条件](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-conditions-available-at-each-filtering-layer)、[系统单播地址表](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-getunicastipaddresstable)、[ALE 重新授权](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-re-authorization)、[WFP 条件标志](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-flags-)、[WFP 对象生命周期](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management)、[WFP 条件字节序](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-)。
+## 静态与动态卸载
 
-Windows 编译、WinDivert 重注入与 `DropFlow` 交接模拟测试、动态规则端点生命周期、规则过期与重叠五元组测试、WFP 条件构造和本机回环地址接口查询测试已通过。当前工作区没有可读取的 WinDivert DLL/驱动：官方 2.2.2-A 压缩包下载后被本机安全软件拒绝读取，因此尚无真实驱动收发结果。本机进程也未提升为管理员，未执行 WFP 规则安装。WinDivert 官方说明需要配套的 DLL/已签名驱动，并以管理员权限打开句柄。[官方发行页](https://reqrypt.org/windivert.html)。
+### 静态前缀卸载
+
+- **本机模式（`network`）**：将有序传输规则开头连续的 `drop` 前缀（遇到首条 `accept` 停止）编译为 WFP 过滤器，在单个事务内提交到 IPv4/IPv6 的 `ALE_AUTH_CONNECT` 与 `ALE_AUTH_RECV_ACCEPT` 层，随会话结束自动撤销。WFP 初始化失败时自动回退到 WinDivert 逐包执行。
+- **转发模式（`forward`）**：由于 WFP `IPFORWARD` 层无 TCP/UDP 端口匹配且转发流无本机 ALE 身份，静态 `drop` 前缀由优先级 1 的 WinDivert `DROP` 句柄执行，优先级 0 的普通句柄继续处理其余流量。
+
+### 本机动态流阻断（WFP + WinDivert FLOW）
+
+在 `network` 模式下，只要配置了 `--http-host`、`--tls-sni`、`--dns-name` 或包含可能产生 `DropFlow` 的表达式规则（TCP/UDP `block` 或 TCP `drop_packet`），后端会在打开网络包句柄前先启动 WinDivert FLOW 监听（`flow::FlowEvents`）：
+
+- FLOW 事件提供连接的端点 ID、双端地址、协议与 PID。收到 `DropFlow` 后，后台线程仅对存在唯一端点 ID 的五元组安装 WFP 阻断规则，通过系统单播地址表查询本机 IP 对应的接口 LUID 限定作用域（匹配多个接口或未找到时留在 WinDivert 用户态阻断）。
+- 动态规则附加 `IS_REAUTHORIZE` 标志，仅拦截已有连接的重新授权而不影响新连接首次建连；每条规则 5 分钟后自动过期（每 30 秒巡检），端点删除或出现重叠端点时立即撤销，防止 FLOW 删除事件丢失导致规则永久残留。撤销后若连接仍活跃，由 WinDivert 继续逐包阻断。
+
+## 当前验证范围
+
+Windows 侧编译、WinDivert 重注入与 `DropFlow` 交接模拟、FLOW 端点生命周期、规则过期、WFP 条件构造与接口 LUID 查询均已通过单元测试。实际部署需要配套签名的 WinDivert 2.2 DLL/驱动并以管理员权限运行，真实驱动收发与 WFP 线上流量尚待在具备驱动权限的 Windows 环境完成实测。
+
+参考：[WinDivert 2.2 文档](https://reqrypt.org/windivert-doc.html)、[WFP 过滤层参考](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-conditions-available-at-each-filtering-layer)。
